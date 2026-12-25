@@ -1,0 +1,563 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <ctype.h>
+#include <math.h>
+#include <inttypes.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+
+#include "driver/i2c.h"
+#include "driver/gpio.h"
+#include "driver/gptimer.h"
+#include "esp_timer.h"
+#include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include "esp_log.h"
+
+/* ======================== CẤU HÌNH PHẦN CỨNG VER 3 ======================== */
+#define I2C_MASTER_SDA_IO           GPIO_NUM_8      // Ver 3: U2 GPIO8  -> GY-521 & DS1 SDA
+#define I2C_MASTER_SCL_IO           GPIO_NUM_9      // Ver 3: U2 GPIO9  -> GY-521 & DS1 SCL
+#define MPU_INT_GPIO                GPIO_NUM_4      // Ver 3: U2 GPIO4  -> GY-521 INT (dự phòng)
+
+#define I2C_MASTER_NUM              I2C_NUM_0
+#define I2C_MASTER_FREQ_HZ          400000          // I2C Fast Mode 400 kHz
+#define I2C_IMU_TIMEOUT_MS          5               // Ngắn hơn chu kỳ 10 ms để tránh kẹt nhịp
+
+#define MPU6050_ADDR                0x68            // Ver 3: AD0 nối GND
+#define OLED_ADDR                   0x3C            // Ver 3: DS1 OLED 1.3" I2C (thường 0x3C)
+
+// 1 = SH1106 (phổ biến trên OLED 1.3" thực tế, offset cột +2)
+// 0 = SSD1306 (OLED 0.96" hoặc mô phỏng Wokwi, offset cột 0)
+#define ENABLE_OLED                 1
+#define OLED_TYPE_SH1106            1
+#define OLED_REFRESH_MS             200             // Làm tươi màn hình 5 Hz (không ảnh hưởng 100 Hz)
+
+/* ======================== THANH GHI MPU6050 =============================== */
+#define MPU6050_SMPLRT_DIV          0x19
+#define MPU6050_CONFIG              0x1A
+#define MPU6050_GYRO_CONFIG         0x1B
+#define MPU6050_ACCEL_CONFIG        0x1C
+#define MPU6050_ACCEL_XOUT_H        0x3B
+#define MPU6050_PWR_MGMT_1          0x6B
+#define MPU6050_WHO_AM_I            0x75
+
+/* ======================== THAM SỐ LẤY MẪU & LỌC BÙ ======================== */
+#define SAMPLE_PERIOD_US            10000           // 10,000 us = 10 ms (100 Hz)
+#define ALPHA                       0.98f           // Hệ số lọc bù (0.95 - 0.98)
+#define RAD_TO_DEG                  57.2957795f
+#define CALIB_SAMPLES               2000
+
+#define ACCEL_SCALE_2G              16384.0f        // ±2g   -> 16384 LSB/g
+#define GYRO_SCALE_250DPS           131.0f          // ±250 °/s -> 131 LSB/(°/s)
+
+/* ======================== BIẾN TOÀN CỤC =================================== */
+static const char *TAG = "UAV3_VER3";
+
+static SemaphoreHandle_t i2c_mutex = NULL;
+static TaskHandle_t imu_task_handle = NULL;
+static portMUX_TYPE state_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static bool oled_present = false;
+static float gx_bias = 0.0f;
+static float gy_bias = 0.0f;
+static float gz_bias = 0.0f;
+
+typedef struct {
+    float roll;
+    float pitch;
+    float dt_ms;
+    int64_t latency_us;
+    uint32_t sample_count;
+    bool imu_ok;
+} system_state_t;
+
+static system_state_t g_state = {0};
+
+/* ======================== FONT 5x7 TỐI GIẢN CHO OLED ====================== */
+typedef struct {
+    char ch;
+    uint8_t cols[5];
+} glyph5x7_t;
+
+static const glyph5x7_t FONT_5X7[] = {
+    {' ', {0x00, 0x00, 0x00, 0x00, 0x00}},
+    {'-', {0x08, 0x08, 0x08, 0x08, 0x08}},
+    {'+', {0x08, 0x08, 0x3E, 0x08, 0x08}},
+    {'.', {0x00, 0x60, 0x60, 0x00, 0x00}},
+    {':', {0x00, 0x36, 0x36, 0x00, 0x00}},
+    {'=', {0x14, 0x14, 0x14, 0x14, 0x14}},
+    {'/', {0x20, 0x10, 0x08, 0x04, 0x02}},
+    {'(', {0x00, 0x1C, 0x22, 0x41, 0x00}},
+    {')', {0x00, 0x41, 0x22, 0x1C, 0x00}},
+    {'0', {0x3E, 0x51, 0x49, 0x45, 0x3E}},
+    {'1', {0x00, 0x42, 0x7F, 0x40, 0x00}},
+    {'2', {0x42, 0x61, 0x51, 0x49, 0x46}},
+    {'3', {0x22, 0x41, 0x49, 0x49, 0x36}},
+    {'4', {0x18, 0x14, 0x12, 0x7F, 0x10}},
+    {'5', {0x27, 0x45, 0x45, 0x45, 0x39}},
+    {'6', {0x3C, 0x4A, 0x49, 0x49, 0x30}},
+    {'7', {0x01, 0x71, 0x09, 0x05, 0x03}},
+    {'8', {0x36, 0x49, 0x49, 0x49, 0x36}},
+    {'9', {0x06, 0x49, 0x49, 0x29, 0x1E}},
+    {'A', {0x7E, 0x11, 0x11, 0x11, 0x7E}},
+    {'B', {0x7F, 0x49, 0x49, 0x49, 0x36}},
+    {'C', {0x3E, 0x41, 0x41, 0x41, 0x22}},
+    {'D', {0x7F, 0x41, 0x41, 0x22, 0x1C}},
+    {'E', {0x7F, 0x49, 0x49, 0x49, 0x41}},
+    {'F', {0x7F, 0x09, 0x09, 0x09, 0x01}},
+    {'G', {0x3E, 0x41, 0x49, 0x49, 0x7A}},
+    {'H', {0x7F, 0x08, 0x08, 0x08, 0x7F}},
+    {'I', {0x00, 0x41, 0x7F, 0x41, 0x00}},
+    {'K', {0x7F, 0x08, 0x14, 0x22, 0x41}},
+    {'L', {0x7F, 0x40, 0x40, 0x40, 0x40}},
+    {'M', {0x7F, 0x02, 0x0C, 0x02, 0x7F}},
+    {'N', {0x7F, 0x04, 0x08, 0x10, 0x7F}},
+    {'O', {0x3E, 0x41, 0x41, 0x41, 0x3E}},
+    {'P', {0x7F, 0x09, 0x09, 0x09, 0x06}},
+    {'R', {0x7F, 0x09, 0x19, 0x29, 0x46}},
+    {'S', {0x26, 0x49, 0x49, 0x49, 0x32}},
+    {'T', {0x01, 0x01, 0x7F, 0x01, 0x01}},
+    {'U', {0x3F, 0x40, 0x40, 0x40, 0x3F}},
+    {'V', {0x1F, 0x20, 0x40, 0x20, 0x1F}},
+    {'W', {0x3F, 0x40, 0x38, 0x40, 0x3F}},
+    {'X', {0x63, 0x14, 0x08, 0x14, 0x63}},
+    {'Y', {0x07, 0x08, 0x70, 0x08, 0x07}},
+    {'Z', {0x61, 0x51, 0x49, 0x45, 0x43}},
+};
+
+static const uint8_t *font5x7_get(char ch) {
+    char c = (char)toupper((unsigned char)ch);
+    for (size_t i = 0; i < sizeof(FONT_5X7) / sizeof(FONT_5X7[0]); i++) {
+        if (FONT_5X7[i].ch == c) {
+            return FONT_5X7[i].cols;
+        }
+    }
+    return FONT_5X7[0].cols; // Ký tự lạ -> khoảng trắng
+}
+
+/* ======================== KHỞI TẠO GPIO & I2C ============================= */
+static void gpio_init_mpu_int_pin(void) {
+    // GPIO4 nối tới chân INT của GY-521 trên mạch Ver 3.
+    // Tạm đặt ở chế độ Input (tắt ngắt ngoài) vì hệ thống đang lấy mẫu bằng GPTimer.
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << MPU_INT_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
+}
+
+static esp_err_t i2c_master_init(void) {
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        // Bật pull-up nội (~45k) an toàn khi song song với trở kéo có sẵn trên GY-521 / OLED
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+    };
+    esp_err_t err = i2c_param_config(I2C_MASTER_NUM, &conf);
+    if (err != ESP_OK) {
+        return err;
+    }
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+
+/* ======================== GIAO TIẾP MPU6050 =============================== */
+static esp_err_t mpu6050_write_byte(uint8_t reg, uint8_t data) {
+    uint8_t write_buf[2] = {reg, data};
+    if (xSemaphoreTake(i2c_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, MPU6050_ADDR,
+                                               write_buf, sizeof(write_buf),
+                                               pdMS_TO_TICKS(I2C_IMU_TIMEOUT_MS));
+    xSemaphoreGive(i2c_mutex);
+    return err;
+}
+
+static esp_err_t mpu6050_read_bytes(uint8_t reg, uint8_t *data, size_t len, TickType_t mutex_wait) {
+    if (xSemaphoreTake(i2c_mutex, mutex_wait) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_write_read_device(I2C_MASTER_NUM, MPU6050_ADDR,
+                                                 &reg, 1, data, len,
+                                                 pdMS_TO_TICKS(I2C_IMU_TIMEOUT_MS));
+    xSemaphoreGive(i2c_mutex);
+    return err;
+}
+
+static esp_err_t mpu6050_init(void) {
+    uint8_t who_am_i = 0;
+    esp_err_t err = ESP_FAIL;
+
+    for (int retry = 0; retry < 5; retry++) {
+        err = mpu6050_read_bytes(MPU6050_WHO_AM_I, &who_am_i, 1, pdMS_TO_TICKS(20));
+        if (err == ESP_OK && who_am_i == MPU6050_ADDR) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    if (err != ESP_OK || who_am_i != MPU6050_ADDR) {
+        ESP_LOGE(TAG, "Khong nhan dien duoc MPU6050 (err=%s, WHO_AM_I=0x%02X)",
+                 esp_err_to_name(err), who_am_i);
+        return ESP_ERR_NOT_FOUND;
+    }
+    ESP_LOGI(TAG, "MPU6050 WHO_AM_I = 0x%02X (OK)", who_am_i);
+
+    // PWR_MGMT_1 = 0x01: Thức dậy và chọn PLL với trục X gyro (ổn định hơn RC nội 8 MHz)
+    err = mpu6050_write_byte(MPU6050_PWR_MGMT_1, 0x01);
+    // CONFIG = 0x03: Bật DLPF (~44 Hz Accel / ~42 Hz Gyro), tốc độ nội bộ = 1 kHz
+    if (err == ESP_OK) err = mpu6050_write_byte(MPU6050_CONFIG, 0x03);
+    // SMPLRT_DIV = 0x00: Giữ thanh ghi mẫu nội 1 kHz để mỗi nhịp GPTimer 100 Hz luôn đọc mẫu mới
+    if (err == ESP_OK) err = mpu6050_write_byte(MPU6050_SMPLRT_DIV, 0x00);
+    // GYRO_CONFIG = 0x00: ±250 deg/s (131 LSB/(deg/s))
+    if (err == ESP_OK) err = mpu6050_write_byte(MPU6050_GYRO_CONFIG, 0x00);
+    // ACCEL_CONFIG = 0x00: ±2g (16384 LSB/g)
+    if (err == ESP_OK) err = mpu6050_write_byte(MPU6050_ACCEL_CONFIG, 0x00);
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+    return err;
+}
+
+/* ======================== DRIVER OLED 128x64 I2C ========================== */
+static esp_err_t oled_write_page(uint8_t page, const uint8_t page_data[128]) {
+    uint8_t col_offset = OLED_TYPE_SH1106 ? 2 : 0;
+    uint8_t cmd_buf[4] = {
+        0x00,
+        (uint8_t)(0xB0 + (page & 0x07)),
+        (uint8_t)(col_offset & 0x0F),
+        (uint8_t)(0x10 | (col_offset >> 4))
+    };
+    uint8_t data_buf[129];
+    data_buf[0] = 0x40;
+    memcpy(&data_buf[1], page_data, 128);
+
+    // Giữ mutex chỉ trong 1 page (~3 ms ở 400 kHz) để không chặn task IMU 100 Hz
+    if (xSemaphoreTake(i2c_mutex, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR,
+                                               cmd_buf, sizeof(cmd_buf),
+                                               pdMS_TO_TICKS(10));
+    if (err == ESP_OK) {
+        err = i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR,
+                                         data_buf, sizeof(data_buf),
+                                         pdMS_TO_TICKS(15));
+    }
+    xSemaphoreGive(i2c_mutex);
+    return err;
+}
+
+static void oled_render_text_line(uint8_t page_buf[128], const char *text) {
+    memset(page_buf, 0x00, 128);
+    int x = 0;
+    for (size_t i = 0; text[i] != '\0' && (x + 5) <= 128; i++) {
+        const uint8_t *glyph = font5x7_get(text[i]);
+        for (int col = 0; col < 5; col++) {
+            page_buf[x + col] = glyph[col];
+        }
+        x += 6;
+    }
+}
+
+static esp_err_t oled_print_line(uint8_t page, const char *text) {
+    uint8_t page_buf[128];
+    oled_render_text_line(page_buf, text);
+    return oled_write_page(page, page_buf);
+}
+
+static void oled_clear(void) {
+    uint8_t zeros[128] = {0};
+    for (uint8_t p = 0; p < 8; p++) {
+        oled_write_page(p, zeros);
+    }
+}
+
+static esp_err_t oled_init(void) {
+#if !ENABLE_OLED
+    return ESP_ERR_NOT_SUPPORTED;
+#else
+    static const uint8_t init_cmds[] = {
+        0x00,                   // Control byte: command stream
+        0xAE,                   // Display OFF
+        0xD5, 0x80,             // Clock divide / oscillator frequency
+        0xA8, 0x3F,             // Multiplex ratio = 1/64
+        0xD3, 0x00,             // Display offset = 0
+        0x40,                   // Display start line = 0
+#if OLED_TYPE_SH1106
+        0xAD, 0x8B,             // SH1106: Bật DC-DC nội
+        0x32,                   // SH1106: Điện áp pump 8.0V
+#else
+        0x20, 0x02,             // SSD1306: Page addressing mode
+        0x8D, 0x14,             // SSD1306: Bật charge pump
+#endif
+        0xA1,                   // Segment remap
+        0xC8,                   // COM scan direction remapped
+        0xDA, 0x12,             // COM pins hardware config (128x64)
+        0x81, 0xCF,             // Contrast
+        0xD9, 0xF1,             // Pre-charge period
+        0xDB, 0x40,             // VCOMH deselect level
+        0xA4,                   // Entire display ON follows RAM
+        0xA6,                   // Normal display (không đảo màu)
+        0xAF                    // Display ON
+    };
+
+    if (xSemaphoreTake(i2c_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = i2c_master_write_to_device(I2C_MASTER_NUM, OLED_ADDR,
+                                               init_cmds, sizeof(init_cmds),
+                                               pdMS_TO_TICKS(20));
+    xSemaphoreGive(i2c_mutex);
+    if (err == ESP_OK) {
+        oled_clear();
+    }
+    return err;
+#endif
+}
+
+/* ======================== HIỆU CHUẨN TĨNH GYROSCOPE ======================= */
+static void calibrate_gyro(void) {
+    ESP_LOGI(TAG, "Dang hieu chuan Gyro Bias (%d mau)... Giu cam bien DUNG YEN!", CALIB_SAMPLES);
+    double sum_gx = 0.0, sum_gy = 0.0, sum_gz = 0.0;
+    int valid_samples = 0;
+    uint8_t raw_data[14];
+
+    for (int i = 0; i < CALIB_SAMPLES; i++) {
+        if (mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, raw_data, sizeof(raw_data),
+                               pdMS_TO_TICKS(20)) == ESP_OK) {
+            int16_t gx_raw = (int16_t)((raw_data[8] << 8) | raw_data[9]);
+            int16_t gy_raw = (int16_t)((raw_data[10] << 8) | raw_data[11]);
+            int16_t gz_raw = (int16_t)((raw_data[12] << 8) | raw_data[13]);
+            sum_gx += gx_raw;
+            sum_gy += gy_raw;
+            sum_gz += gz_raw;
+            valid_samples++;
+        }
+#if configTICK_RATE_HZ >= 1000
+        vTaskDelay(pdMS_TO_TICKS(1));
+#else
+        // Dự phòng nếu configTICK_RATE_HZ = 100 (vd: Wokwi mặc định)
+        esp_rom_delay_us(1000);
+        if ((i % 20) == 0) {
+            vTaskDelay(1);
+        }
+#endif
+    }
+
+    if (valid_samples > 0) {
+        gx_bias = (float)(sum_gx / valid_samples);
+        gy_bias = (float)(sum_gy / valid_samples);
+        gz_bias = (float)(sum_gz / valid_samples);
+    }
+    ESP_LOGI(TAG, "Hieu chuan xong (%d/%d mau)! Bias Gx=%.2f, Gy=%.2f, Gz=%.2f",
+             valid_samples, CALIB_SAMPLES, gx_bias, gy_bias, gz_bias);
+}
+
+/* ======================== NGẮT PHẦN CỨNG GPTIMER (100 Hz) ================= */
+static bool IRAM_ATTR timer_isr_callback(gptimer_handle_t timer,
+                                         const gptimer_alarm_event_data_t *edata,
+                                         void *user_ctx) {
+    (void)timer;
+    (void)edata;
+    BaseType_t high_task_awoken = pdFALSE;
+    TaskHandle_t task = (TaskHandle_t)user_ctx;
+
+    // Chỉ gửi thông báo đánh thức imu_task, KHÔNG đọc I2C trong ISR
+    if (task != NULL) {
+        vTaskNotifyGiveFromISR(task, &high_task_awoken);
+    }
+    return (high_task_awoken == pdTRUE);
+}
+
+static esp_err_t start_hardware_timer_100hz(TaskHandle_t notify_task) {
+    gptimer_handle_t gptimer = NULL;
+    gptimer_config_t timer_config = {
+        .clk_src = GPTIMER_CLK_SRC_DEFAULT,
+        .direction = GPTIMER_COUNT_UP,
+        .resolution_hz = 1000000,               // 1 MHz -> 1 tick = 1 us
+    };
+    esp_err_t err = gptimer_new_timer(&timer_config, &gptimer);
+    if (err != ESP_OK) return err;
+
+    gptimer_event_callbacks_t cbs = {
+        .on_alarm = timer_isr_callback,
+    };
+    err = gptimer_register_event_callbacks(gptimer, &cbs, notify_task);
+    if (err != ESP_OK) return err;
+
+    err = gptimer_enable(gptimer);
+    if (err != ESP_OK) return err;
+
+    gptimer_alarm_config_t alarm_config = {
+        .alarm_count = SAMPLE_PERIOD_US,        // Ngắt mỗi 10,000 us (100 Hz)
+        .reload_count = 0,
+        .flags.auto_reload_on_alarm = true,
+    };
+    err = gptimer_set_alarm_action(gptimer, &alarm_config);
+    if (err != ESP_OK) return err;
+
+    return gptimer_start(gptimer);
+}
+
+/* ======================== TASK XỬ LÝ IMU (CORE 1, PRIO 5) ================= */
+static void imu_task(void *pvParameters) {
+    (void)pvParameters;
+    uint8_t raw_data[14];
+    float roll = 0.0f, pitch = 0.0f;
+    uint32_t sample_count = 0;
+    int64_t last_time_us = 0;
+    bool first_sample = true;
+
+    printf("--- BAT DAU LAY MAU 100Hz (NGAT PHAN CUNG GPTIMER) ---\n");
+
+    while (1) {
+        // Ngủ 0% CPU cho đến khi ngắt phần cứng GPTimer đánh thức
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        int64_t now_us = esp_timer_get_time();
+        int64_t elapsed_us = first_sample ? SAMPLE_PERIOD_US : (now_us - last_time_us);
+        last_time_us = now_us;
+
+        float dt = elapsed_us / 1000000.0f;
+        if (dt <= 0.0f || dt > 0.1f) {
+            dt = SAMPLE_PERIOD_US / 1000000.0f;
+        }
+
+        esp_err_t err = mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, raw_data, sizeof(raw_data),
+                                           pdMS_TO_TICKS(8));
+        if (err == ESP_OK) {
+            int16_t ax_raw = (int16_t)((raw_data[0] << 8) | raw_data[1]);
+            int16_t ay_raw = (int16_t)((raw_data[2] << 8) | raw_data[3]);
+            int16_t az_raw = (int16_t)((raw_data[4] << 8) | raw_data[5]);
+            int16_t gx_raw = (int16_t)((raw_data[8] << 8) | raw_data[9]);
+            int16_t gy_raw = (int16_t)((raw_data[10] << 8) | raw_data[11]);
+
+            float ax = ax_raw / ACCEL_SCALE_2G;
+            float ay = ay_raw / ACCEL_SCALE_2G;
+            float az = az_raw / ACCEL_SCALE_2G;
+            float gx = (gx_raw - gx_bias) / GYRO_SCALE_250DPS;
+            float gy = (gy_raw - gy_bias) / GYRO_SCALE_250DPS;
+
+            float roll_acc  = atan2f(ay, az) * RAD_TO_DEG;
+            float pitch_acc = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+
+            if (first_sample) {
+                // Khởi tạo góc ban đầu từ gia tốc kế để tránh quá độ khi mới bật nguồn
+                roll = roll_acc;
+                pitch = pitch_acc;
+                first_sample = false;
+            } else {
+                roll  = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * roll_acc;
+                pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * pitch_acc;
+            }
+
+            int64_t latency_us = esp_timer_get_time() - now_us;
+            sample_count++;
+
+            portENTER_CRITICAL(&state_mux);
+            g_state.roll = roll;
+            g_state.pitch = pitch;
+            g_state.dt_ms = elapsed_us / 1000.0f;
+            g_state.latency_us = latency_us;
+            g_state.sample_count = sample_count;
+            g_state.imu_ok = true;
+            portEXIT_CRITICAL(&state_mux);
+
+            printf("Sample=%" PRIu32 " | dt=%.3f ms | Latency=%" PRId64 " us | Roll=%.2f deg | Pitch=%.2f deg\n",
+                   sample_count, elapsed_us / 1000.0f, latency_us, roll, pitch);
+        } else {
+            portENTER_CRITICAL(&state_mux);
+            g_state.imu_ok = false;
+            portEXIT_CRITICAL(&state_mux);
+            ESP_LOGW(TAG, "Loi doc MPU6050: %s", esp_err_to_name(err));
+        }
+    }
+}
+
+/* ======================== TASK HIỂN THỊ OLED (CORE 0, PRIO 2) ============= */
+static void oled_task(void *pvParameters) {
+    (void)pvParameters;
+    char line[32];
+    system_state_t snap;
+
+    oled_print_line(0, "UAV-3 IMU  VER 3");
+
+    while (1) {
+        portENTER_CRITICAL(&state_mux);
+        snap = g_state;
+        portEXIT_CRITICAL(&state_mux);
+
+        snprintf(line, sizeof(line), "ROLL : %+7.2f DEG", snap.roll);
+        oled_print_line(2, line);
+        taskYIELD(); // Nhường CPU ngay giữa các page I2C nếu imu_task cần chạy
+
+        snprintf(line, sizeof(line), "PITCH: %+7.2f DEG", snap.pitch);
+        oled_print_line(4, line);
+        taskYIELD();
+
+        snprintf(line, sizeof(line), "FS:100HZ LAT:%4.2fMS", snap.latency_us / 1000.0f);
+        oled_print_line(6, line);
+        taskYIELD();
+
+        snprintf(line, sizeof(line), "DT:%5.2fMS  %s",
+                 snap.dt_ms, snap.imu_ok ? "0X68 OK" : "I2C ERR");
+        oled_print_line(7, line);
+
+        vTaskDelay(pdMS_TO_TICKS(OLED_REFRESH_MS));
+    }
+}
+
+/* ======================== HÀM MAIN ======================================== */
+void app_main(void) {
+    gpio_init_mpu_int_pin();
+    ESP_ERROR_CHECK(i2c_master_init());
+
+    i2c_mutex = xSemaphoreCreateMutex();
+    configASSERT(i2c_mutex != NULL);
+
+    if (oled_init() == ESP_OK) {
+        oled_present = true;
+        ESP_LOGI(TAG, "OLED 128x64 I2C (0x%02X, %s) san sang",
+                 OLED_ADDR, OLED_TYPE_SH1106 ? "SH1106" : "SSD1306");
+        oled_print_line(0, "UAV-3 IMU  VER 3");
+        oled_print_line(2, "INIT MPU6050...");
+    } else {
+        oled_present = false;
+        ESP_LOGW(TAG, "Khong phat hien OLED tai 0x%02X, tiep tuc chay qua UART.", OLED_ADDR);
+    }
+
+    if (mpu6050_init() != ESP_OK) {
+        if (oled_present) {
+            oled_print_line(2, "ERR: MPU6050 NACK");
+            oled_print_line(4, "CHECK GPIO8/9/0X68");
+        }
+        return;
+    }
+
+    if (oled_present) {
+        oled_print_line(2, "CALIBRATING GYRO...");
+        oled_print_line(4, "KEEP SENSOR STILL");
+    }
+    calibrate_gyro();
+
+    // Tạo IMU task trên Core 1 (ưu tiên cao = 5) trước khi bật ngắt GPTimer
+    xTaskCreatePinnedToCore(imu_task, "imu_task", 4096, NULL, 5, &imu_task_handle, 1);
+
+    // Khởi động ngắt phần cứng GPTimer 100 Hz (10,000 us)
+    ESP_ERROR_CHECK(start_hardware_timer_100hz(imu_task_handle));
+
+    // Tạo OLED task trên Core 0 (ưu tiên thấp = 2) nếu phát hiện có màn hình DS1
+    if (oled_present) {
+        xTaskCreatePinnedToCore(oled_task, "oled_task", 3072, NULL, 2, NULL, 0);
+    }
+}
