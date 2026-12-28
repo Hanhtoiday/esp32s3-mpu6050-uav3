@@ -1,0 +1,151 @@
+#include <stdio.h>
+#include <math.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/i2c.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+
+#define I2C_MASTER_SCL_IO           9
+#define I2C_MASTER_SDA_IO           8
+#define I2C_MASTER_NUM              I2C_NUM_0
+#define I2C_MASTER_FREQ_HZ          400000
+#define MPU6050_ADDR                0x68
+
+#define MPU6050_PWR_MGMT_1          0x6B
+#define MPU6050_CONFIG              0x1A
+#define MPU6050_GYRO_CONFIG         0x1B
+#define MPU6050_ACCEL_CONFIG        0x1C
+#define MPU6050_ACCEL_XOUT_H        0x3B
+#define MPU6050_WHO_AM_I            0x75
+
+#define SAMPLE_PERIOD_US            10000   // 10,000 us = 10 ms (100 Hz)
+#define ALPHA                       0.98f
+#define RAD_TO_DEG                  57.2957795f
+
+static const char *TAG = "UAV3_IMU";
+static TaskHandle_t imu_task_handle = NULL;
+
+// Biến lưu sai số tĩnh Gyro
+static float gx_bias = 0.0f, gy_bias = 0.0f;
+
+static esp_err_t i2c_master_init(void) {
+    i2c_config_t conf = {
+        .mode = I2C_MODE_MASTER,
+        .sda_io_num = I2C_MASTER_SDA_IO,
+        .scl_io_num = I2C_MASTER_SCL_IO,
+        .sda_pullup_en = GPIO_PULLUP_ENABLE,
+        .scl_pullup_en = GPIO_PULLUP_ENABLE,
+        .master.clk_speed = I2C_MASTER_FREQ_HZ,
+    };
+    i2c_param_config(I2C_MASTER_NUM, &conf);
+    return i2c_driver_install(I2C_MASTER_NUM, conf.mode, 0, 0, 0);
+}
+
+static esp_err_t mpu6050_write_byte(uint8_t reg, uint8_t data) {
+    uint8_t write_buf[2] = {reg, data};
+    return i2c_master_write_to_device(I2C_MASTER_NUM, MPU6050_ADDR, write_buf, sizeof(write_buf), pdMS_TO_TICKS(100));
+}
+
+static esp_err_t mpu6050_read_bytes(uint8_t reg, uint8_t *data, size_t len) {
+    return i2c_master_write_read_device(I2C_MASTER_NUM, MPU6050_ADDR, &reg, 1, data, len, pdMS_TO_TICKS(100));
+}
+
+// 1. HÀM NGẮT TIMER (Callback chạy định kỳ đúng mỗi 10,000 us)
+static void timer_callback(void *arg) {
+    // Chỉ gửi tín hiệu đánh thức IMU Task, KHÔNG đọc I2C trong ngắt
+    if (imu_task_handle != NULL) {
+        xTaskNotifyGive(imu_task_handle);
+    }
+}
+
+// 2. TASK XỬ LÝ IMU (Ngủ chờ tín hiệu từ ngắt Timer)
+static void imu_task(void *pvParameters) {
+    uint8_t raw_data[14];
+    float roll = 0.0f, pitch = 0.0f;
+    uint32_t sample_count = 0;
+    int64_t last_time_us = esp_timer_get_time();
+
+    printf("--- BAT DAU LAY MAU 100Hz (NGAT TIMER) ---\n");
+
+    while (1) {
+        // Ngủ hoàn toàn (0% CPU) cho đến khi nhận được ngắt từ Timer
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        int64_t now_us = esp_timer_get_time();
+        int64_t elapsed_us = now_us - last_time_us;
+        last_time_us = now_us;
+        float dt = elapsed_us / 1000000.0f;
+
+        if (mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, raw_data, 14) == ESP_OK) {
+            int16_t ax_raw = (raw_data[0] << 8) | raw_data[1];
+            int16_t ay_raw = (raw_data[2] << 8) | raw_data[3];
+            int16_t az_raw = (raw_data[4] << 8) | raw_data[5];
+            int16_t gx_raw = (raw_data[8] << 8) | raw_data[9];
+            int16_t gy_raw = (raw_data[10] << 8) | raw_data[11];
+
+            float ax = ax_raw / 16384.0f;
+            float ay = ay_raw / 16384.0f;
+            float az = az_raw / 16384.0f;
+            float gx = (gx_raw - gx_bias) / 131.0f;
+            float gy = (gy_raw - gy_bias) / 131.0f;
+
+            float roll_acc  = atan2f(ay, az) * RAD_TO_DEG;
+            float pitch_acc = atan2f(-ax, sqrtf(ay * ay + az * az)) * RAD_TO_DEG;
+
+            roll  = ALPHA * (roll + gx * dt) + (1.0f - ALPHA) * roll_acc;
+            pitch = ALPHA * (pitch + gy * dt) + (1.0f - ALPHA) * pitch_acc;
+
+            int64_t latency_us = esp_timer_get_time() - now_us;
+            sample_count++;
+
+            // In kèm nhãn và đơn vị rõ ràng để chụp ảnh báo cáo
+            printf("Sample=%lu | dt=%.3f ms | Latency=%lld us | Roll=%.2f deg | Pitch=%.2f deg\n",
+                   (unsigned long)sample_count, elapsed_us / 1000.0f, latency_us, roll, pitch);
+        }
+    }
+}
+
+void app_main(void) {
+    ESP_ERROR_CHECK(i2c_master_init());
+
+    uint8_t who_am_i = 0;
+    mpu6050_read_bytes(MPU6050_WHO_AM_I, &who_am_i, 1);
+    ESP_LOGI(TAG, "MPU6050 WHO_AM_I = 0x%02X", who_am_i);
+
+    mpu6050_write_byte(MPU6050_PWR_MGMT_1, 0x00);
+    mpu6050_write_byte(MPU6050_CONFIG, 0x03);       // DLPF ~44Hz
+    mpu6050_write_byte(MPU6050_GYRO_CONFIG, 0x00);  // ±250 deg/s
+    mpu6050_write_byte(MPU6050_ACCEL_CONFIG, 0x00); // ±2g
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    // Hiệu chuẩn Bias tĩnh 2000 mẫu
+    ESP_LOGI(TAG, "Dang hieu chuan Gyro Bias... Giu cam bien DUNG YEN!");
+    double sum_gx = 0, sum_gy = 0;
+    uint8_t raw_data[14];
+    const int calib_samples = 2000;
+    for (int i = 0; i < calib_samples; i++) {
+        if (mpu6050_read_bytes(MPU6050_ACCEL_XOUT_H, raw_data, 14) == ESP_OK) {
+            int16_t gx_raw = (raw_data[8] << 8) | raw_data[9];
+            int16_t gy_raw = (raw_data[10] << 8) | raw_data[11];
+            sum_gx += gx_raw;
+            sum_gy += gy_raw;
+        }
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    gx_bias = sum_gx / calib_samples;
+    gy_bias = sum_gy / calib_samples;
+    ESP_LOGI(TAG, "Hieu chuan xong! Bias Gx=%.2f, Gy=%.2f", gx_bias, gy_bias);
+
+    // 3. Tạo IMU Task (ghim vào Core 1, mức ưu tiên cao = 5)
+    xTaskCreatePinnedToCore(imu_task, "imu_task", 4096, NULL, 5, &imu_task_handle, 1);
+
+    // 4. Khởi tạo và chạy Ngắt Timer định kỳ 10,000 us (100 Hz)
+    const esp_timer_create_args_t timer_args = {
+        .callback = &timer_callback,
+        .name = "imu_100hz_timer"
+    };
+    esp_timer_handle_t periodic_timer;
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &periodic_timer));
+    ESP_ERROR_CHECK(esp_timer_start_periodic(periodic_timer, SAMPLE_PERIOD_US));
+}
